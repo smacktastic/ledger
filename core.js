@@ -122,10 +122,47 @@ export function paymentDue(state, a, today = dayKey()) {
   }
   return null;
 }
-export function attention(state, today = dayKey()) {
-  const out = [];
+// The account a card is paid from automatically, if one is chosen and still exists.
+export const payer = (state, a) => (a.payFrom && state.accounts.find(x => x.id === a.payFrom && x.kind === 'cash')) || null;
+
+// Last statement close before a due date. Issuers leave about 3 weeks or more between the two.
+export function closeBefore(closeDay, due) {
+  for (const o of [0, -1, -2]) { const c = dueIn(closeDay, due, o); if (dayNum(due) - dayNum(c) >= 18) return c; }
+  return null;
+}
+// The next payment on a card. `cents` is what is left to pay on the statement:
+// what is owed now minus purchases made since the statement closed. If that cannot
+// be worked out, `exact` is false and `cents` is the full amount owed, the most it could be.
+export function nextPayment(state, a, today = dayKey()) {
+  if (a.kind !== 'card' || !a.dueDay) return null;
+  let due = dueIn(a.dueDay, today, 0);
+  if (due < today) due = dueIn(a.dueDay, today, 1);
+  const owed = Math.max(0, -latest(state, a.id)), close = a.closeDay ? closeBefore(a.closeDay, due) : null;
+  if (close && close >= today) return { due, close, open: true, exact: false, cents: null };
+  if (close && a.since?.close === close) return { due, close, open: false, exact: true, cents: Math.max(0, owed - a.since.cents) };
+  return { due, close, open: false, exact: false, cents: owed };
+}
+// Accounts that may not cover the automatic card payments coming out of them.
+export function shortfalls(state, today = dayKey()) {
+  const by = new Map();
   for (const a of state.accounts) {
-    const p = paymentDue(state, a, today);
+    const from = payer(state, a), p = from && nextPayment(state, a, today);
+    if (!p || !p.cents) continue;
+    // Without a statement amount, look only two weeks ahead so new purchases do not cause false alarms.
+    if (!p.exact && dayNum(p.due) - dayNum(today) > 14) continue;
+    by.set(from, [...(by.get(from) || []), p]);
+  }
+  const out = [];
+  for (const [a, list] of by) {
+    const sum = list.reduce((s, p) => s + p.cents, 0), short = sum - latest(state, a.id);
+    if (short > 0) out.push({ type: 'short', a, short, sum, exact: list.every(p => p.exact), days: -1, due: list.map(p => p.due).sort().at(-1) });
+  }
+  return out;
+}
+export function attention(state, today = dayKey()) {
+  const out = shortfalls(state, today);
+  for (const a of state.accounts) {
+    const p = payer(state, a) ? null : paymentDue(state, a, today);
     if (p) out.push({ type: 'due', a, ...p });
     if (a.kind === 'cash' && a.low != null && latest(state, a.id) < a.low) out.push({ type: 'low', a, days: 0 });
   }
@@ -207,13 +244,13 @@ export async function claim(token, fetcher = fetch) {
   return access;
 }
 
-export async function fetchBalances(access, fetcher = fetch) {
+export async function fetchBalances(access, fetcher = fetch, query = 'balances-only=1') {
   const u = checkUrl(access);
   const auth = btoa(decodeURIComponent(u.username) + ':' + decodeURIComponent(u.password));
   u.username = ''; u.password = '';
   let r;
   try {
-    r = await fetcher(u.href.replace(/\/$/, '') + '/accounts?version=2&balances-only=1', {
+    r = await fetcher(u.href.replace(/\/$/, '') + '/accounts?version=2&' + query, {
       headers: { Authorization: 'Basic ' + auth }, credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer',
     });
   } catch { throw new SyncError('Could not reach SimpleFIN. Showing your last saved balances.'); }
@@ -275,6 +312,33 @@ export function merge(state, data, now = new Date()) {
   state.errors = [...(data.errlist || []).map(e => String(e.msg || e.code || 'Unknown problem').slice(0, 300)), ...skipped];
   state.lastSync = now.getTime();
   return added;
+}
+
+// Which cards need their purchases since the last statement, and from when.
+export function purchaseQuery(state, today = dayKey()) {
+  const cards = [];
+  for (const a of state.accounts) {
+    const p = a.key && a.closeDay ? nextPayment(state, a, today) : null;
+    if (p?.close && !p.open) cards.push({ a, close: p.close });
+  }
+  if (!cards.length) return null;
+  const from = Math.min(...cards.map(c => dayNum(c.close))) * 86400;
+  return { cards, query: `start-date=${from}&` + cards.map(c => 'account=' + encodeURIComponent(c.a.rawId)).join('&') };
+}
+// Keeps only the total of purchases after the statement closed. The transactions themselves are discarded.
+export function applyPurchases(cards, data) {
+  const failed = new Set((data.errlist || []).filter(e => e.account_id).map(e => e.account_id));
+  const badConn = new Set((data.errlist || []).filter(e => e.conn_id && !e.account_id).map(e => e.conn_id));
+  for (const { a, close } of cards) {
+    const got = data.accounts.find(x => x.conn_id + '|' + x.id === a.key);
+    if (!got || !Array.isArray(got.transactions) || failed.has(got.id) || badConn.has(got.conn_id)) { a.since = null; continue; }
+    let cents = 0;
+    for (const t of got.transactions) {
+      const c = toCents(t.amount), n = a.flip ? -c : c;
+      if (t.posted && n < 0 && new Date(t.posted * 1000).toISOString().slice(0, 10) > close) cents -= n;
+    }
+    a.since = { close, cents };
+  }
 }
 
 // Reverses the sign of an account's whole history.

@@ -43,6 +43,7 @@ const money = c => usd.format(c / 100).replace('-', '−');
 const signed = c => (c > 0 ? '+' : '') + money(c);
 const pct = p => p == null ? '' : `${p > 0 ? '+' : p < 0 ? '−' : ''}${Math.abs(p * 100).toFixed(1)}%`;
 const niceDay = k => new Date(k + 'T12:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+const shortDay = k => new Date(k + 'T12:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
 const when = t => {
   const d = new Date(t), time = d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
   return C.dayKey(d) === C.dayKey() ? `today at ${time}` : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
@@ -176,6 +177,14 @@ async function sync(quiet = false) {
     const data = await C.fetchBalances(state.accessUrl);
     if (at !== session) return;
     added = C.merge(state, data);
+    const q = C.purchaseQuery(state);
+    if (q) {
+      try {
+        const tx = await C.fetchBalances(state.accessUrl, fetch, q.query);
+        if (at !== session) return;
+        C.applyPurchases(q.cards, tx);
+      } catch { if (at !== session) return; for (const c of q.cards) c.a.since = null; }
+    }
   } catch (e) {
     if (at !== session) return;
     state.errors = [e instanceof C.SyncError ? e.message : 'Something went wrong while refreshing.'];
@@ -241,21 +250,18 @@ function editAccount(a) {
       help.textContent = mode.value === 'shortcut' ? 'In the Shortcuts app, make a shortcut with the "Open App" action, choose your bank\'s app, and give it a name. Type that exact name here.'
         : mode.value === 'url' ? 'Any https link, or an app link if you know it.' : mode.value === 'site' ? '' : 'The next time you tap this account, Ledger shows you how to set this up.'; };
     mode.onchange = upd; upd();
-    const due = input({ inputMode: 'numeric', placeholder: 'For example 15', value: a.dueDay || '' });
     const low = moneyInput({ value: a.low != null ? (a.low / 100).toFixed(2) : '' });
-    const dueValue = () => { const t = due.value.trim(); need(/^\d{1,2}$/.test(t) && +t >= 1 && +t <= 31, 'Enter the due day as a number from 1 to 31.'); return +t; };
     const pd = input({ type: 'date', max: C.dayKey() }), pv = moneyInput();
     return [
       !manual && h('p.soft.small', {}, `${a.inst}. Balance from ${when(a.asOf || state.lastSync)}.`),
       formOf(async () => {
         const c = manual ? amount(bal, 'the value') : null, cc = a.kind === 'asset' && cost.value.trim() ? amount(cost, 'the purchase price') : null;
         if (a.inst && (mode.value === 'shortcut' || mode.value === 'url')) { need(target.value.trim(), 'Enter the shortcut name or link.'); need(mode.value !== 'url' || C.safeLink(target.value), 'Enter a full link, starting with https://'); }
-        const dd = a.kind === 'card' && due.value.trim() ? dueValue() : null, lo = a.kind === 'cash' && low.value.trim() ? amount(low, 'the limit') : null;
+        const lo = a.kind === 'cash' && low.value.trim() ? amount(low, 'the limit') : null;
         if (manual) { need(nick.value.trim(), 'Enter a name.'); a.name = nick.value.trim(); a.nick = ''; if (c !== (owed ? -now : now)) C.record(state, a.id, owed ? -c : c); }
         else a.nick = nick.value.trim();
         if (a.kind === 'asset') a.cost = cc;
         if (a.kind === 'cash') a.low = lo;
-        if (a.kind === 'card' && dd !== (a.dueDay || null)) { a.dueDay = dd; a.dueSince = C.dayKey(); a.paidFor = null; }
         if (!manual && flip.checked !== a.flip) C.flipAccount(state, a);
         setKind(a, kind.value);
         if (a.inst) { if (mode.value) state.links[a.inst] = { type: mode.value, value: target.value.trim() }; else delete state.links[a.inst]; }
@@ -264,11 +270,7 @@ function editAccount(a) {
         field('Name', nick), manual && field(owed ? 'Amount you owe now' : 'Value now', bal), field('Show under', kind),
         a.kind === 'asset' && field('What you paid (optional)', cost),
         a.kind === 'cash' && field('Warn me when it drops below (optional)', low),
-        a.kind === 'card' && field('Payment due day each month (optional)', due),
-        a.kind === 'card' && h('button.btn', { type: 'button', onclick: () => {
-          try { handOver(C.reminderFile(nick.value.trim() || label(a), dueValue()), 'payment-reminder.ics', 'text/calendar'); } catch (e) { toast(e.message); }
-        } }, 'Add a monthly reminder to Calendar'),
-        a.kind === 'card' && h('p.soft.small', {}, 'Alerts you 3 days before and at 9 AM on the due day. It includes the name above, but no amounts.'),
+        a.kind === 'card' && h('button.btn', { type: 'button', onclick: () => { d.close(); cardPayments(); } }, 'Card payment details'),
         !manual && h('label.check', {}, flip, 'Balance shows with the wrong sign'),
         a.inst && field(`Tapping any ${a.inst} account opens`, mode), a.inst && targetField, a.inst && help),
       h('details', {}, h('summary', {}, 'Add a past balance'),
@@ -318,6 +320,38 @@ function addManual(kind) {
     }, 'Add', field('Name', name), field('Type', k), vl, costF, instF);
   });
 }
+// Due day, statement day and paying account for every card, on one screen.
+function cardPayments() {
+  const cards = state.accounts.filter(a => a.kind === 'card'), cash = state.accounts.filter(a => a.kind === 'cash');
+  sheet('Card payment details', d => {
+    const day = v => input({ inputMode: 'numeric', placeholder: 'For example 15', value: v || '' });
+    const read = (el, what, a) => { const t = el.value.trim(); if (!t) return null; need(/^\d{1,2}$/.test(t) && +t >= 1 && +t <= 31, `${label(a)}: enter the ${what} as a number from 1 to 31.`); return +t; };
+    const rows = cards.map(a => {
+      const due = day(a.dueDay), close = day(a.closeDay), from = h('select', {}, h('option', { value: '' }, 'I pay it myself'), cash.map(c => h('option', { value: c.id }, label(c))));
+      from.value = C.payer(state, a)?.id || '';
+      return { a, due, close, from };
+    });
+    // Choosing an account for one card fills in the cards not set yet.
+    rows.forEach(r => { r.touched = !!r.from.value; r.from.onchange = () => { r.touched = true; rows.forEach(o => { if (!o.touched) o.from.value = r.from.value; }); }; });
+    return [h('p.soft', {}, 'Ledger uses the statement closing day to work out how much each autopay will take. It is on your statement. Without it, you see the most it could be.'),
+      formOf(async () => {
+        const vals = rows.map(r => ({ r, due: read(r.due, 'due day', r.a), close: read(r.close, 'closing day', r.a) }));
+        for (const { r, due, close } of vals) need(due || (!close && !r.from.value) || !r.touched, `${label(r.a)}: add the due day too.`);
+        let fetchNeeded = false;
+        for (const { r, due, close } of vals) {
+          const a = r.a;
+          if (due !== (a.dueDay || null)) { a.dueDay = due; a.dueSince = C.dayKey(); a.paidFor = null; }
+          if (close !== (a.closeDay || null)) { a.closeDay = close; a.since = null; if (close && a.key) fetchNeeded = true; }
+          a.payFrom = due && r.from.value ? r.from.value : null;
+        }
+        d.close(); await commit(); if (fetchNeeded) sync(true);
+      }, 'Save', rows.map(r => h('.group', {}, h('h3', {}, label(r.a)),
+        field('Payment due day', r.due), field('Statement closing day', r.close), field('Paid automatically from', r.from),
+        h('button.btn', { type: 'button', onclick: () => {
+          try { const v = read(r.due, 'due day', r.a); need(v, 'Enter the due day first.'); handOver(C.reminderFile(label(r.a), v), 'payment-reminder.ics', 'text/calendar'); } catch (e) { toast(e.message); }
+        } }, 'Add a monthly reminder to Calendar'))))];
+  });
+}
 function flowsSheet() {
   const inv = state.accounts.filter(a => a.kind === 'invest');
   sheet('Deposits and withdrawals', d => {
@@ -362,12 +396,20 @@ function changePass() {
 }
 
 /* ---------- dashboard ---------- */
+function paymentLine(a) {
+  const p = C.nextPayment(state, a), from = C.payer(state, a), day = p && shortDay(p.due);
+  if (!p) return null;
+  if (p.open) return `Next payment ${day}, statement not closed yet`;
+  if (!p.cents) return `Nothing left to pay for ${day}`;
+  return `${from ? 'Autopay' : 'You pay'} ${p.exact ? 'about' : 'up to'} ${money(p.cents)} by ${day}`;
+}
 function row(a) {
   const v = C.latest(state, a.id), owed = C.OWED.has(a.kind), unset = a.kind !== 'asset' && a.inst && !state.links[a.inst], link = a.kind === 'asset' || unset ? null : C.linkFor(state, a);
   const stale = a.key && state.lastSync && a.asOf && Date.now() - a.asOf > 4 * 864e5;
   const gain = a.kind === 'asset' && a.cost > 0 ? (v - a.cost) / a.cost : null;
+  const pay = paymentLine(a);
   const sub = [a.inst, stale && `from ${when(a.asOf)}`].filter(Boolean).join(', ');
-  const body = [h('.who', {}, h('b', {}, label(a)), sub && h('span.soft.small', {}, sub)),
+  const body = [h('.who', {}, h('b', {}, label(a)), sub && h('span.soft.small', {}, sub), pay && h('.small', {}, pay)),
     h('.amt.num', {}, money(owed ? Math.abs(v) : v), owed && v > 0 ? h('span.small.good', {}, 'credit') : gain != null && h('span.small.soft', {}, `${pct(gain) || '0.0%'} since bought`))];
   return h('.row', {}, link
     ? h('a.open', { href: link, rel: 'noopener noreferrer', ...(link.startsWith('https:') ? { target: '_blank' } : {}) }, body)
@@ -378,12 +420,14 @@ function section(kind, title, empty, cls = '') {
   const list = state.accounts.filter(a => a.kind === kind), t = C.total(state, list);
   return h('section' + cls, {}, h('.head', {}, h('h2', {}, title), h('span.num', {}, money(C.OWED.has(kind) ? -t + 0 : t))),
     h('.card', {}, list.length ? list.map(row) : h('p.empty', {}, empty)),
+    kind === 'card' && list.length > 0 && h('button.btn', { type: 'button', onclick: cardPayments }, 'Card payment details'),
     (kind === 'asset' || kind === 'loan' || !state.accessUrl) && h('button.btn', { type: 'button', onclick: () => addManual(kind) }, { cash: 'Add an account', card: 'Add a card', invest: 'Add an account', asset: 'Add an asset', loan: 'Add a loan' }[kind]));
 }
 function attentionBox() {
   const list = C.attention(state);
   if (!list.length) return null;
-  const phrase = ({ type, a, days, due }) => type === 'low' ? `${label(a)} is below ${money(a.low)}`
+  const phrase = ({ type, a, days, due, short, exact }) => type === 'short' ? `${label(a)} may be ${exact ? 'about' : 'up to'} ${money(short)} short for card payments through ${shortDay(due)}`
+    : type === 'low' ? `${label(a)} is below ${money(a.low)}`
     : `${label(a)} payment ${days > 1 ? `due in ${days} days` : days === 1 ? 'due tomorrow' : days === 0 ? 'due today' : `was due ${niceDay(due)}`}`;
   return h('section', {}, h('.head', {}, h('h2', {}, 'Needs attention')), h('.card', {}, list.map(x => h('.row.attn', {}, h('span', {}, phrase(x)),
     x.type === 'due' && h('button', { type: 'button', 'aria-label': `Mark ${label(x.a)} as paid`, onclick: async () => { x.a.paidFor = x.due; await commit(); toast('Marked as paid until next month.'); } }, 'Paid')))));
@@ -457,8 +501,12 @@ function openSample() {
   const r = add('invest', 'Roth IRA', 'Vanguard', 64200, 52000); add('invest', 'Brokerage', 'Vanguard', 38900, 33500); add('invest', '401(k)', 'Vanguard', 121000, 104000);
   add('asset', 'House', '', 415000, 402000, { cost: 35000000 }); add('asset', 'Car', '', 19500, 23000, { cost: 3100000 }); add('loan', 'Mortgage', '', -268000, -275000);
   const soon = new Date(); soon.setDate(soon.getDate() + 4);
-  Object.assign(st.accounts.find(a => a.name === 'Travel Card'), { dueDay: soon.getDate(), dueSince: C.dayKey() });
-  st.accounts[0].low = 500000;
+  const biz = add('cash', 'Business Checking', 'Chase', 900, 1500);
+  for (const [n, cents] of [['Cash Rewards Card', 20000], ['Travel Card', 5000]]) {
+    const a = st.accounts.find(x => x.name === n), closed = new Date(); closed.setDate(closed.getDate() - 21);
+    Object.assign(a, { dueDay: soon.getDate(), closeDay: closed.getDate(), payFrom: biz, dueSince: C.dayKey() });
+    a.since = { close: C.nextPayment(st, a).close, cents };
+  }
   st.flows.push({ id: '1', acc: r, day: C.numDay(today - 180), cents: 600000 });
   session++; vault = null; sample = true; state = st; render(); scrollTo(0, 0);
 }
