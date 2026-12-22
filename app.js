@@ -231,20 +231,21 @@ function editAccount(a) {
     const cost = moneyInput({ value: a.cost != null ? (a.cost / 100).toFixed(2) : '' });
     const flip = h('input', { type: 'checkbox', checked: a.flip });
     const cur = a.inst ? state.links[a.inst] : null;
-    const mode = h('select', {}, h('option', { value: '' }, 'Automatic'), h('option', { value: 'shortcut' }, 'Shortcut on this iPhone'), h('option', { value: 'url' }, 'Link'));
+    const mode = h('select', {}, h('option', { value: '' }, 'Not set up yet'), h('option', { value: 'shortcut' }, 'The bank\'s app'), h('option', { value: 'site' }, 'The bank\'s website'), h('option', { value: 'url' }, 'Another link'));
     mode.value = cur?.type || '';
     const target = input({ value: cur?.value || '', autocapitalize: 'off', spellcheck: false });
     const targetField = field('Shortcut name or link', target), help = h('p.soft.small');
-    const upd = () => { targetField.hidden = !mode.value;
+    const upd = () => { const typed = mode.value === 'shortcut' || mode.value === 'url'; targetField.hidden = !typed;
+      if (mode.value === 'shortcut' && !target.value) target.value = C.shortcutName(a.inst);
       help.textContent = mode.value === 'shortcut' ? 'In the Shortcuts app, make a shortcut with the "Open App" action, choose your bank\'s app, and give it a name. Type that exact name here.'
-        : mode.value === 'url' ? 'Any https link, or an app link if you know it.' : 'Opens the bank\'s app if the bank supports it, or its website.'; };
+        : mode.value === 'url' ? 'Any https link, or an app link if you know it.' : mode.value === 'site' ? '' : 'The next time you tap this account, Ledger shows you how to set this up.'; };
     mode.onchange = upd; upd();
     const pd = input({ type: 'date', max: C.dayKey() }), pv = moneyInput();
     return [
       !manual && h('p.soft.small', {}, `${a.inst}. Balance from ${when(a.asOf || state.lastSync)}.`),
       formOf(async () => {
         const c = manual ? amount(bal, 'the value') : null, cc = a.kind === 'asset' && cost.value.trim() ? amount(cost, 'the purchase price') : null;
-        if (a.inst && mode.value) { need(target.value.trim(), 'Enter the shortcut name or link.'); need(mode.value !== 'url' || C.safeLink(target.value), 'Enter a full link, starting with https://'); }
+        if (a.inst && (mode.value === 'shortcut' || mode.value === 'url')) { need(target.value.trim(), 'Enter the shortcut name or link.'); need(mode.value !== 'url' || C.safeLink(target.value), 'Enter a full link, starting with https://'); }
         if (manual) { need(nick.value.trim(), 'Enter a name.'); a.name = nick.value.trim(); a.nick = ''; if (c !== (owed ? -now : now)) C.record(state, a.id, owed ? -c : c); }
         else a.nick = nick.value.trim();
         if (a.kind === 'asset') a.cost = cc;
@@ -268,6 +269,25 @@ function editAccount(a) {
         twice(manual ? 'Delete this' : 'Remove', 'Tap again to confirm', async () => {
           state.accounts = state.accounts.filter(x => x !== a); delete state.hist[a.id]; state.flows = state.flows.filter(f => f.acc !== a.id); d.close(); await commit();
         }))];
+  });
+}
+// First tap on a bank's account: set up a one-time Shortcut that opens its app.
+function setupOpen(a) {
+  const name = C.shortcutName(a.inst), site = C.linkFor(state, a), bank = name.slice(5);
+  sheet(`Open the ${bank} app`, d => {
+    const pick = (type, value) => async () => { state.links[a.inst] = { type, value }; d.close(); await commit(); toast(type === 'shortcut' ? `Done. Tap a ${bank} account to open the app.` : `${bank} accounts will open the website.`); };
+    return [
+      h('p', {}, `iPhones do not let Ledger open the ${bank} app directly. A Shortcut can. You set it up once for each bank.`),
+      h('ol', {},
+        h('li', {}, 'Tap "Make the Shortcut" below. The Shortcuts app opens with a new, empty shortcut.'),
+        h('li', {}, 'Search for the action "Open App" and add it.'),
+        h('li', {}, `Tap the word "App" in that action and choose ${bank}.`),
+        h('li', {}, 'Tap the name at the top, choose Rename, and name it exactly:', h('p', {}, h('b', {}, name))),
+        h('li', {}, 'Tap Done, come back to Ledger, and tap "I made it".')),
+      h('button.btn', { type: 'button', onclick: async () => { try { await navigator.clipboard.writeText(name); toast('Name copied.'); } catch { toast('Could not copy. Type the name instead.'); } } }, 'Copy the name'),
+      h('a.btn', { href: 'shortcuts://create-shortcut' }, 'Make the Shortcut'),
+      h('button.btn.main', { type: 'button', onclick: pick('shortcut', name) }, 'I made it'),
+      site && h('button.btn', { type: 'button', onclick: pick('site', '') }, 'Use the website instead')];
   });
 }
 function addManual(kind) {
@@ -330,7 +350,7 @@ function changePass() {
 
 /* ---------- dashboard ---------- */
 function row(a) {
-  const v = C.latest(state, a.id), owed = C.OWED.has(a.kind), link = a.kind === 'asset' ? null : C.linkFor(state, a);
+  const v = C.latest(state, a.id), owed = C.OWED.has(a.kind), unset = a.kind !== 'asset' && a.inst && !state.links[a.inst], link = a.kind === 'asset' || unset ? null : C.linkFor(state, a);
   const stale = a.key && state.lastSync && a.asOf && Date.now() - a.asOf > 4 * 864e5;
   const gain = a.kind === 'asset' && a.cost > 0 ? (v - a.cost) / a.cost : null;
   const sub = [a.inst, stale && `from ${when(a.asOf)}`].filter(Boolean).join(', ');
@@ -338,7 +358,7 @@ function row(a) {
     h('.amt.num', {}, money(owed ? Math.abs(v) : v), owed && v > 0 ? h('span.small.good', {}, 'credit') : gain != null && h('span.small.soft', {}, `${pct(gain) || '0.0%'} since bought`))];
   return h('.row', {}, link
     ? h('a.open', { href: link, rel: 'noopener noreferrer', ...(link.startsWith('https:') ? { target: '_blank' } : {}) }, body)
-    : h('button.open', { type: 'button', onclick: () => editAccount(a) }, body),
+    : h('button.open', { type: 'button', onclick: () => unset ? setupOpen(a) : editAccount(a) }, body),
     icon('more', `Edit ${label(a)}`, () => editAccount(a)));
 }
 function section(kind, title, empty, cls = '') {

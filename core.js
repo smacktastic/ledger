@@ -199,11 +199,11 @@ export function guessKind(name, inst, cents) {
 // Folds a SimpleFIN reply into the state. Returns ids of accounts not seen before.
 export function merge(state, data, now = new Date()) {
   const conns = new Map((data.connections || []).map(c => [c.conn_id, c]));
-  const today = dayKey(now), added = [];
+  const today = dayKey(now), added = [], skipped = [];
   const incoming = new Set(data.accounts.map(a => a.conn_id + '|' + a.id));
   for (const a of data.accounts) {
     const cents = toCents(a.balance);
-    if (cents === null || !a.id) continue;
+    if (cents === null || !a.id) { skipped.push(`${String(a.name || 'An account')}: SimpleFIN did not send a balance, so it is not updated here.`); continue; }
     const c = conns.get(a.conn_id) || {};
     const key = a.conn_id + '|' + a.id, org = c.org_id || '', name = String(a.name || 'Account');
     let acc = state.accounts.find(x => x.key === key);
@@ -233,7 +233,7 @@ export function merge(state, data, now = new Date()) {
     acc.asOf = Number(a['balance-date']) * 1000 || now.getTime();
     record(state, acc.id, acc.flip ? -cents : cents, today);
   }
-  state.errors = (data.errlist || []).map(e => String(e.msg || e.code || 'Unknown problem').slice(0, 300));
+  state.errors = [...(data.errlist || []).map(e => String(e.msg || e.code || 'Unknown problem').slice(0, 300)), ...skipped];
   state.lastSync = now.getTime();
   return added;
 }
@@ -257,6 +257,12 @@ export function safeLink(s) {
     const u = new URL(String(s).trim());
     return /^(javascript|data|vbscript|file|blob|about|http):$/.test(u.protocol) ? null : u.href;
   } catch { return null; }
+}
+// Short, predictable name for the iPhone Shortcut that opens a bank's app.
+export function shortcutName(inst) {
+  const known = [[/navy ?federal/i, 'Navy Federal'], [/usaa/i, 'USAA'], [/vanguard/i, 'Vanguard']].find(([re]) => re.test(inst));
+  const name = known ? known[1] : inst.replace(/\b(federal )?credit union\b|\bN\.?A\.?$|[^\w\s&'-]/gi, ' ').replace(/\s+/g, ' ').trim();
+  return 'Open ' + (name || 'Bank');
 }
 export function linkFor(state, acc) {
   const custom = state.links[acc.inst];
