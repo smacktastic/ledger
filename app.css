@@ -79,3 +79,5 @@ ol { padding-left: 22px; } li { margin: 6px 0; } p { margin: 8px 0; }
 #cover { position: fixed; inset: 0; background: var(--bg); z-index: 2147483647; }
 #toast { position: fixed; left: 16px; right: 16px; bottom: calc(env(safe-area-inset-bottom) + 20px); max-width: 528px; margin: auto; padding: 14px 16px; border-radius: 12px; background: var(--ink); color: var(--bg); opacity: 0; pointer-events: none; transition: opacity .2s; }
 #toast.on { opacity: 1; }
+.attn { align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px 8px 16px; min-height: 56px; border-left: 4px solid var(--bad); }
+.attn span { min-width: 0; overflow-wrap: anywhere; } .attn button { flex: none; min-height: 44px; padding: 0 16px; border: 1px solid var(--line); border-radius: 10px; background: none; color: var(--accent); font-weight: 600; }

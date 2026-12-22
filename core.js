@@ -106,6 +106,45 @@ export function investReturn(state, accts, from, to) {
   return { gain, net, pct: span > 0 && base > 0 ? gain / base : null };
 }
 
+/* ---------- payments due and low balances ---------- */
+// Due date in the month `offset` months from `today`. Day 31 becomes the last day of shorter months.
+function dueIn(day, today, offset) {
+  const [y, m] = today.split('-').map(Number);
+  const last = new Date(Date.UTC(y, m + offset, 0)).getUTCDate();
+  return new Date(Date.UTC(y, m - 1 + offset, Math.min(day, last))).toISOString().slice(0, 10);
+}
+// The payment to mention now, or null: due within 7 days, or up to 7 days past and not marked paid.
+export function paymentDue(state, a, today = dayKey()) {
+  if (a.kind !== 'card' || !a.dueDay || latest(state, a.id) >= 0) return null;
+  for (const o of [-1, 0, 1]) {
+    const due = dueIn(a.dueDay, today, o), days = dayNum(due) - dayNum(today);
+    if (Math.abs(days) <= 7 && due >= (a.dueSince || '') && due > (a.paidFor || '')) return { due, days };
+  }
+  return null;
+}
+export function attention(state, today = dayKey()) {
+  const out = [];
+  for (const a of state.accounts) {
+    const p = paymentDue(state, a, today);
+    if (p) out.push({ type: 'due', a, ...p });
+    if (a.kind === 'cash' && a.low != null && latest(state, a.id) < a.low) out.push({ type: 'low', a, days: 0 });
+  }
+  return out.sort((x, y) => x.days - y.days);
+}
+// A repeating calendar event on the due day, with alerts 3 days before and that morning. No amounts.
+export function reminderFile(name, day, today = dayKey()) {
+  let first = dueIn(day, today, 0);
+  if (first < today) first = dueIn(day, today, 1);
+  const d = first.replace(/-/g, '');
+  const rule = day <= 28 ? `BYMONTHDAY=${day}` : `BYMONTHDAY=${[28, 29, 30, 31].filter(n => n <= day).join(',')};BYSETPOS=-1`;
+  const title = `${name} payment due`.replace(/[\r\n]+/g, ' ').replace(/[\\;,]/g, '\\$&');
+  const fold = l => { let out = '', n = 0; for (const c of l) { const b = new TextEncoder().encode(c).length; if (n + b > 72) { out += '\r\n '; n = 1; } out += c; n += b; } return out; };
+  const alarm = t => ['BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${title}`, `TRIGGER:${t}`, 'END:VALARM'];
+  return ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Ledger//EN', 'BEGIN:VEVENT', `UID:${crypto.randomUUID()}`,
+    `DTSTAMP:${new Date().toISOString().replace(/[-:]|\.\d+/g, '')}`, `DTSTART:${d}T090000`, `DTEND:${d}T091500`,
+    `RRULE:FREQ=MONTHLY;${rule}`, `SUMMARY:${title}`, ...alarm('-P3D'), ...alarm('PT0S'), 'END:VEVENT', 'END:VCALENDAR', ''].map(fold).join('\r\n');
+}
+
 /* ---------- encryption ---------- */
 const ITER = 600000;
 const b64 = u8 => { let s = ''; for (const b of u8) s += String.fromCharCode(b); return btoa(s); };

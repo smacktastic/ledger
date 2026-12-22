@@ -156,9 +156,10 @@ function restoreButton(text) {
   } });
   return h('div', {}, file, h('button.btn', { type: 'button', onclick: () => file.click() }, text));
 }
-async function backup() {
-  const raw = localStorage.getItem(STORE), name = `ledger-backup-${C.dayKey()}.json`;
-  const f = new File([raw], name, { type: 'application/json' });
+const backup = () => handOver(localStorage.getItem(STORE), `ledger-backup-${C.dayKey()}.json`, 'application/json');
+// Opens the share sheet with a file, or downloads it where sharing is not available.
+async function handOver(text, name, type) {
+  const f = new File([text], name, { type });
   if (navigator.canShare?.({ files: [f] })) { try { await navigator.share({ files: [f] }); return; } catch (e) { if (e.name === 'AbortError') return; } }
   const u = URL.createObjectURL(f); h('a', { href: u, download: name }).click(); setTimeout(() => URL.revokeObjectURL(u), 60e3);
 }
@@ -240,15 +241,21 @@ function editAccount(a) {
       help.textContent = mode.value === 'shortcut' ? 'In the Shortcuts app, make a shortcut with the "Open App" action, choose your bank\'s app, and give it a name. Type that exact name here.'
         : mode.value === 'url' ? 'Any https link, or an app link if you know it.' : mode.value === 'site' ? '' : 'The next time you tap this account, Ledger shows you how to set this up.'; };
     mode.onchange = upd; upd();
+    const due = input({ inputMode: 'numeric', placeholder: 'For example 15', value: a.dueDay || '' });
+    const low = moneyInput({ value: a.low != null ? (a.low / 100).toFixed(2) : '' });
+    const dueValue = () => { const t = due.value.trim(); need(/^\d{1,2}$/.test(t) && +t >= 1 && +t <= 31, 'Enter the due day as a number from 1 to 31.'); return +t; };
     const pd = input({ type: 'date', max: C.dayKey() }), pv = moneyInput();
     return [
       !manual && h('p.soft.small', {}, `${a.inst}. Balance from ${when(a.asOf || state.lastSync)}.`),
       formOf(async () => {
         const c = manual ? amount(bal, 'the value') : null, cc = a.kind === 'asset' && cost.value.trim() ? amount(cost, 'the purchase price') : null;
         if (a.inst && (mode.value === 'shortcut' || mode.value === 'url')) { need(target.value.trim(), 'Enter the shortcut name or link.'); need(mode.value !== 'url' || C.safeLink(target.value), 'Enter a full link, starting with https://'); }
+        const dd = a.kind === 'card' && due.value.trim() ? dueValue() : null, lo = a.kind === 'cash' && low.value.trim() ? amount(low, 'the limit') : null;
         if (manual) { need(nick.value.trim(), 'Enter a name.'); a.name = nick.value.trim(); a.nick = ''; if (c !== (owed ? -now : now)) C.record(state, a.id, owed ? -c : c); }
         else a.nick = nick.value.trim();
         if (a.kind === 'asset') a.cost = cc;
+        if (a.kind === 'cash') a.low = lo;
+        if (a.kind === 'card' && dd !== (a.dueDay || null)) { a.dueDay = dd; a.dueSince = C.dayKey(); a.paidFor = null; }
         if (!manual && flip.checked !== a.flip) C.flipAccount(state, a);
         setKind(a, kind.value);
         if (a.inst) { if (mode.value) state.links[a.inst] = { type: mode.value, value: target.value.trim() }; else delete state.links[a.inst]; }
@@ -256,6 +263,12 @@ function editAccount(a) {
       }, 'Save',
         field('Name', nick), manual && field(owed ? 'Amount you owe now' : 'Value now', bal), field('Show under', kind),
         a.kind === 'asset' && field('What you paid (optional)', cost),
+        a.kind === 'cash' && field('Warn me when it drops below (optional)', low),
+        a.kind === 'card' && field('Payment due day each month (optional)', due),
+        a.kind === 'card' && h('button.btn', { type: 'button', onclick: () => {
+          try { handOver(C.reminderFile(nick.value.trim() || label(a), dueValue()), 'payment-reminder.ics', 'text/calendar'); } catch (e) { toast(e.message); }
+        } }, 'Add a monthly reminder to Calendar'),
+        a.kind === 'card' && h('p.soft.small', {}, 'Alerts you 3 days before and at 9 AM on the due day. It includes the name above, but no amounts.'),
         !manual && h('label.check', {}, flip, 'Balance shows with the wrong sign'),
         a.inst && field(`Tapping any ${a.inst} account opens`, mode), a.inst && targetField, a.inst && help),
       h('details', {}, h('summary', {}, 'Add a past balance'),
@@ -367,6 +380,14 @@ function section(kind, title, empty, cls = '') {
     h('.card', {}, list.length ? list.map(row) : h('p.empty', {}, empty)),
     (kind === 'asset' || kind === 'loan' || !state.accessUrl) && h('button.btn', { type: 'button', onclick: () => addManual(kind) }, { cash: 'Add an account', card: 'Add a card', invest: 'Add an account', asset: 'Add an asset', loan: 'Add a loan' }[kind]));
 }
+function attentionBox() {
+  const list = C.attention(state);
+  if (!list.length) return null;
+  const phrase = ({ type, a, days, due }) => type === 'low' ? `${label(a)} is below ${money(a.low)}`
+    : `${label(a)} payment ${days > 1 ? `due in ${days} days` : days === 1 ? 'due tomorrow' : days === 0 ? 'due today' : `was due ${niceDay(due)}`}`;
+  return h('section', {}, h('.head', {}, h('h2', {}, 'Needs attention')), h('.card', {}, list.map(x => h('.row.attn', {}, h('span', {}, phrase(x)),
+    x.type === 'due' && h('button', { type: 'button', 'aria-label': `Mark ${label(x.a)} as paid`, onclick: async () => { x.a.paidFor = x.due; await commit(); toast('Marked as paid until next month.'); } }, 'Paid')))));
+}
 function render() {
   if (!state) return;
   const y = scrollY;
@@ -374,6 +395,7 @@ function render() {
     h('.top', {}, h('p.soft.small', {}, sample ? 'Sample data' : busy ? 'Refreshing…' : state.lastSync ? `Refreshed ${when(state.lastSync)}` : ''),
       state.accessUrl && Object.assign(icon('sync', 'Refresh balances', () => sync(), busy ? '.spin' : ''), { disabled: busy }), icon('gear', 'Settings', settings)),
     state.errors.length && h('.notice', { role: 'alert' }, h('b', {}, 'Some balances may be out of date'), state.errors.map(e => h('p.small', {}, e))),
+    attentionBox(),
     section('cash', 'Checking & savings', 'Your checking and savings accounts will show here.', '.first'),
     !state.accessUrl && !sample && h('section', {}, h('button.btn.main', { type: 'button', onclick: connect }, 'Connect your banks')),
     section('card', 'Owed on credit cards', 'What you owe on each card will show here.'),
@@ -434,6 +456,9 @@ function openSample() {
   add('card', 'Cash Rewards Card', 'Navy Federal', -1284, -900); add('card', 'Travel Card', 'Navy Federal', -642, -1500);
   const r = add('invest', 'Roth IRA', 'Vanguard', 64200, 52000); add('invest', 'Brokerage', 'Vanguard', 38900, 33500); add('invest', '401(k)', 'Vanguard', 121000, 104000);
   add('asset', 'House', '', 415000, 402000, { cost: 35000000 }); add('asset', 'Car', '', 19500, 23000, { cost: 3100000 }); add('loan', 'Mortgage', '', -268000, -275000);
+  const soon = new Date(); soon.setDate(soon.getDate() + 4);
+  Object.assign(st.accounts.find(a => a.name === 'Travel Card'), { dueDay: soon.getDate(), dueSince: C.dayKey() });
+  st.accounts[0].low = 500000;
   st.flows.push({ id: '1', acc: r, day: C.numDay(today - 180), cents: 600000 });
   session++; vault = null; sample = true; state = st; render(); scrollTo(0, 0);
 }
